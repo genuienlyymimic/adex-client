@@ -65,7 +65,7 @@ jobs:
             return r;
           };
           const { project } = await (await get(`https://api.mistwarp.org/v1/projects/${id}`)).json();
-          const tag = `build-${String(project.edited).replace(/[^0-9A-Za-z]/g, '')}-r3${process.env.FORCE === 'true' ? `-${process.env.GITHUB_RUN_NUMBER}` : ''}`;
+          const tag = `build-${String(project.edited).replace(/[^0-9A-Za-z]/g, '')}-r5${process.env.FORCE === 'true' ? `-${process.env.GITHUB_RUN_NUMBER}` : ''}`;
           let latest = '';
           try { latest = execFileSync('gh', ['release', 'view', '--json', 'tagName', '-q', '.tagName'], { encoding: 'utf8' }).trim(); } catch {}
           if (latest === tag && process.env.FORCE !== 'true') { console.log('Already up to date'); process.exit(0); }
@@ -133,11 +133,41 @@ jobs:
             }
           })();
           `;
+          // Start on open, serve the game from a web address (myAdex needs one) and allow popup windows
+          function patchMain(src) {
+            const swap = (a, b) => { if (!src.includes(a)) throw new Error('Packager changed, cannot find: ' + a); src = src.replace(a, () => b); };
+            swap("const defaultProjectURL = new URL('./index.html', resourcesURL).href;", `const LOCAL = 'http://127.0.0.1:47821/';
+          const defaultProjectURL = LOCAL + 'index.html';
+          const serveGame = () => new Promise((done) => {
+            const fs = require('fs');
+            const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' };
+            require('http').createServer((req, res) => {
+              const file = path.join(__dirname, decodeURIComponent(req.url.split('?')[0].split('#')[0]));
+              if (!file.startsWith(__dirname + path.sep) || req.headers.host !== '127.0.0.1:47821') { res.writeHead(403); return res.end(); }
+              fs.readFile(file, (err, data) => {
+                res.writeHead(err ? 404 : 200, { 'Content-Type': types[path.extname(file)] || 'application/octet-stream' });
+                res.end(err ? '' : data);
+              });
+            }).on('error', () => app.quit()).listen(47821, '127.0.0.1', done);
+          });`);
+            swap("const isResourceURL = (url) => {", "const isResourceURL = (url) => {\n  if (String(url).startsWith(LOCAL)) return true;");
+            swap("contents.setWindowOpenHandler((details) => {", `contents.on('did-create-window', (win) => { win.webContents.isPopup = true; });
+            contents.setWindowOpenHandler((details) => {
+              if (details.url === 'about:blank' || /^(https?|blob):/.test(details.url)) {
+                return { action: 'allow', overrideBrowserWindowOptions: { width: 460, height: 720, autoHideMenuBar: true } };
+              }`);
+            swap("if (!isResourceURL(url)) {\n      e.preventDefault();", "if (!isResourceURL(url) && !(contents.isPopup && /^(https?|blob):/.test(url))) {\n      e.preventDefault();");
+            swap("app.whenReady().then(() => {\n  createProjectWindow(defaultProjectURL);", "app.whenReady().then(async () => {\n  await serveGame();\n  createProjectWindow(defaultProjectURL);");
+            return src;
+          }
           const files = [];
           for (const [target, file] of [['electron-win64', 'Adex-windows.zip'], ['electron-mac', 'Adex-mac.zip'], ['electron-linux64', 'Adex-linux.zip']]) {
             const packager = new Packager.Packager();
             packager.project = loaded;
             packager.options.target = target;
+            packager.options.autoplay = true;
+            packager.options.controls.greenFlag.enabled = false;
+            packager.options.controls.stopAll.enabled = false;
             packager.options.app.windowTitle = 'Adex';
             packager.options.app.packageName = 'Adex';
               // open the app from the website with adex://
@@ -148,7 +178,7 @@ jobs:
               packager.addElectron = async (p) => {
                 const out = await addElectron(p);
                 const main = out.file(/electron-main\.js$/)[0];
-                out.file(main.name, (await main.async('string')) + LAUNCHER);
+                out.file(main.name, patchMain(await main.async('string')) + LAUNCHER);
                 const page = out.file(/index\.html$/)[0];
                 out.file(page.name, (await page.async('string')).replace(/<!DOCTYPE html>/i, (tag) => `${tag}<style>${PAGE_CSS}</style>`));
                 return out;
