@@ -55,6 +55,7 @@ jobs:
           import fs from 'node:fs';
           import { execFileSync } from 'node:child_process';
           import JSZip from 'jszip';
+          import { createHash } from 'node:crypto';
           import Packager from '@turbowarp/packager';
 
           const id = process.env.PROJECT.split('/project/')[1].split(/[/?#]/)[0];
@@ -64,7 +65,7 @@ jobs:
             return r;
           };
           const { project } = await (await get(`https://api.mistwarp.org/v1/projects/${id}`)).json();
-          const tag = `build-${String(project.edited).replace(/[^0-9A-Za-z]/g, '')}-r2${process.env.FORCE === 'true' ? `-${process.env.GITHUB_RUN_NUMBER}` : ''}`;
+          const tag = `build-${String(project.edited).replace(/[^0-9A-Za-z]/g, '')}-r3${process.env.FORCE === 'true' ? `-${process.env.GITHUB_RUN_NUMBER}` : ''}`;
           let latest = '';
           try { latest = execFileSync('gh', ['release', 'view', '--json', 'tagName', '-q', '.tagName'], { encoding: 'utf8' }).trim(); } catch {}
           if (latest === tag && process.env.FORCE !== 'true') { console.log('Already up to date'); process.exit(0); }
@@ -83,6 +84,37 @@ jobs:
             await Promise.all(names.slice(i, i + 8).map(async (n) =>
               zip.file(n, await (await get(`${project.assetsBase}/${n}`)).arrayBuffer())));
           }
+          // MistWarp fonts that the TurboWarp packager lacks, added to the project as custom fonts
+          const FONT_DIR = 'https://raw.githubusercontent.com/MistWarp/scratch-gui/e9e99d7855fd91b3d467a06c856be65ad6f44d0d/src/lib/tw-scratch-render-fonts/';
+          parsed.customFonts = parsed.customFonts || [];
+          for (const [family, file] of [['Playful', 'BadComic-Regular'], ['Bubbly', 'QTKooper'], ['Bits and Bytes', 'freecam-v2'],
+            ['Technological', 'MonospaceBold'], ['Arcade', 'PressStart2P'], ['Archivo', 'Archivo-Regular'], ['Archivo Black', 'Archivo-Black']]) {
+            const data = Buffer.from(await (await get(`${FONT_DIR}${file}.woff2`)).arrayBuffer());
+            const md5ext = `${createHash('md5').update(data).digest('hex')}.woff2`;
+            zip.file(md5ext, data);
+            parsed.customFonts.push({ system: false, family, fallback: 'Sans Serif', md5ext });
+          }
+          // SVG text only finds a font that is written inside the costume itself
+          const faces = [];
+          for (const f of parsed.customFonts.filter((f) => f.md5ext)) {
+            const b64 = (await zip.file(f.md5ext).async('nodebuffer')).toString('base64');
+            faces.push([f.family, `@font-face{font-family:"${f.family}";src:url(data:font/${f.md5ext.split('.').pop()};base64,${b64})}`]);
+          }
+          const PAGE_CSS = faces.map((f) => f[1]).join('');
+          let fixed = 0;
+          for (const costume of parsed.targets.flatMap((t) => t.costumes)) {
+            if (costume.dataFormat !== 'svg') continue;
+            const svg = await zip.file(costume.md5ext || `${costume.assetId}.svg`).async('string');
+            const used = faces.filter(([family]) => ['"', "'", '&quot;'].some((q) => svg.includes(`${q}${family}${q}`)));
+            if (!used.length) continue;
+            const out = svg.replace(/<svg[^>]*?>/, (tag) => `${tag}<style>${used.map((f) => f[1]).join('')}</style>`);
+            costume.assetId = createHash('md5').update(out).digest('hex');
+            costume.md5ext = `${costume.assetId}.svg`;
+            zip.file(costume.md5ext, out);
+            fixed++;
+          }
+          console.log('Costumes given their fonts:', fixed);
+          zip.file('project.json', JSON.stringify(parsed));
           const loaded = await Packager.loadProject(await zip.generateAsync({ type: 'nodebuffer' }), () => {});
 
           const LAUNCHER = `
@@ -117,6 +149,8 @@ jobs:
                 const out = await addElectron(p);
                 const main = out.file(/electron-main\.js$/)[0];
                 out.file(main.name, (await main.async('string')) + LAUNCHER);
+                const page = out.file(/index\.html$/)[0];
+                out.file(page.name, (await page.async('string')).replace(/<!DOCTYPE html>/i, (tag) => `${tag}<style>${PAGE_CSS}</style>`));
                 return out;
               };
             const { data } = await packager.package();
