@@ -1,0 +1,74 @@
+name: Package Adex
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if nothing changed
+        type: boolean
+permissions:
+  contents: write
+concurrency: package-adex
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      PROJECT: https://mistwarp.org/project/p1797958303848272377CYW5js
+      FORCE: ${{ inputs.force }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install packager
+        run: npm install @turbowarp/packager@3.14.0 jszip@3.10.1
+      - name: Write script
+        run: |
+          cat > package.mjs <<'SCRIPT'
+          import fs from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+          import JSZip from 'jszip';
+          import Packager from '@turbowarp/packager';
+
+          const id = process.env.PROJECT.split('/project/')[1].split(/[/?#]/)[0];
+          const get = async (url) => {
+            const r = await fetch(url);
+            if (!r.ok) throw new Error(`${r.status} from ${url}`);
+            return r;
+          };
+          const { project } = await (await get(`https://api.mistwarp.org/v1/projects/${id}`)).json();
+          const tag = `build-${String(project.edited).replace(/[^0-9A-Za-z]/g, '')}`;
+          let latest = '';
+          try { latest = execFileSync('gh', ['release', 'view', '--json', 'tagName', '-q', '.tagName'], { encoding: 'utf8' }).trim(); } catch {}
+          if (latest === tag && process.env.FORCE !== 'true') { console.log('Already up to date'); process.exit(0); }
+          if (!project.projectJsonUrl) throw new Error('MistWarp gave no project file. Is the project shared publicly?');
+
+          // rebuild the .sb3: project.json plus every costume and sound it names
+          const json = await (await get(project.projectJsonUrl)).text();
+          const zip = new JSZip();
+          zip.file('project.json', json);
+          const names = [...new Set(JSON.parse(json).targets.flatMap((t) => [...t.costumes, ...t.sounds])
+            .map((a) => a.md5ext || `${a.assetId}.${a.dataFormat}`))];
+          for (let i = 0; i < names.length; i += 8) {
+            await Promise.all(names.slice(i, i + 8).map(async (n) =>
+              zip.file(n, await (await get(`${project.assetsBase}/${n}`)).arrayBuffer())));
+          }
+          const loaded = await Packager.loadProject(await zip.generateAsync({ type: 'nodebuffer' }), () => {});
+
+          const files = [];
+          for (const [target, file] of [['electron-win64', 'Adex-windows.zip'], ['electron-mac', 'Adex-mac.zip'], ['electron-linux64', 'Adex-linux.zip']]) {
+            const packager = new Packager.Packager();
+            packager.project = loaded;
+            packager.options.target = target;
+            packager.options.app.windowTitle = 'Adex';
+            packager.options.app.packageName = 'Adex';
+            const { data } = await packager.package();
+            fs.writeFileSync(file, Buffer.from(data));
+            files.push(file);
+          }
+          execFileSync('gh', ['release', 'create', tag, ...files, '--latest', '--title', `Adex ${tag}`, '--notes', 'Built automatically from MistWarp'], { stdio: 'inherit' });
+          SCRIPT
+      - name: Package and release
+        run: node package.mjs
