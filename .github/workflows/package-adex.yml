@@ -64,7 +64,7 @@ jobs:
             return r;
           };
           const { project } = await (await get(`https://api.mistwarp.org/v1/projects/${id}`)).json();
-          const tag = `build-${String(project.edited).replace(/[^0-9A-Za-z]/g, '')}`;
+          const tag = `build-${String(project.edited).replace(/[^0-9A-Za-z]/g, '')}-r2${process.env.FORCE === 'true' ? `-${process.env.GITHUB_RUN_NUMBER}` : ''}`;
           let latest = '';
           try { latest = execFileSync('gh', ['release', 'view', '--json', 'tagName', '-q', '.tagName'], { encoding: 'utf8' }).trim(); } catch {}
           if (latest === tag && process.env.FORCE !== 'true') { console.log('Already up to date'); process.exit(0); }
@@ -74,7 +74,10 @@ jobs:
           const json = await (await get(project.projectJsonUrl)).text();
           const zip = new JSZip();
           zip.file('project.json', json);
-          const names = [...new Set(JSON.parse(json).targets.flatMap((t) => [...t.costumes, ...t.sounds])
+          const parsed = JSON.parse(json);
+          const fonts = (parsed.customFonts || []).filter((f) => f.md5ext);
+          console.log('Fonts included:', fonts.map((f) => f.family).join(', ') || 'none with a file');
+          const names = [...new Set([...parsed.targets.flatMap((t) => [...t.costumes, ...t.sounds]), ...fonts]
             .map((a) => a.md5ext || `${a.assetId}.${a.dataFormat}`))];
           for (let i = 0; i < names.length; i += 8) {
             await Promise.all(names.slice(i, i + 8).map(async (n) =>
@@ -82,6 +85,22 @@ jobs:
           }
           const loaded = await Packager.loadProject(await zip.generateAsync({ type: 'nodebuffer' }), () => {});
 
+          const LAUNCHER = `
+          ;(() => {
+            const { app, BrowserWindow } = require('electron');
+            if (!app.requestSingleInstanceLock()) return app.quit();
+            app.on('second-instance', () => { const w = BrowserWindow.getAllWindows()[0]; if (w) { w.restore(); w.focus(); } });
+            app.setAsDefaultProtocolClient('adex');
+            if (process.platform === 'linux') {
+              const fs = require('fs'), path = require('path');
+              const dir = path.join(app.getPath('home'), '.local/share/applications');
+              fs.mkdirSync(dir, { recursive: true });
+              fs.writeFileSync(path.join(dir, 'adex.desktop'), ['[Desktop Entry]', 'Type=Application', 'Name=Adex',
+                'Exec="' + process.execPath + '" %u', 'MimeType=x-scheme-handler/adex;', ''].join(String.fromCharCode(10)));
+              require('child_process').execFile('xdg-mime', ['default', 'adex.desktop', 'x-scheme-handler/adex'], () => {});
+            }
+          })();
+          `;
           const files = [];
           for (const [target, file] of [['electron-win64', 'Adex-windows.zip'], ['electron-mac', 'Adex-mac.zip'], ['electron-linux64', 'Adex-linux.zip']]) {
             const packager = new Packager.Packager();
@@ -89,6 +108,17 @@ jobs:
             packager.options.target = target;
             packager.options.app.windowTitle = 'Adex';
             packager.options.app.packageName = 'Adex';
+              // open the app from the website with adex://
+              const plistProps = packager.getPlistPropertiesForPrimaryExecutable.bind(packager);
+              packager.getPlistPropertiesForPrimaryExecutable = () => ({ ...plistProps(),
+                CFBundleURLTypes: [{ CFBundleURLName: 'Adex', CFBundleURLSchemes: ['adex'] }] });
+              const addElectron = packager.addElectron.bind(packager);
+              packager.addElectron = async (p) => {
+                const out = await addElectron(p);
+                const main = out.file(/electron-main\.js$/)[0];
+                out.file(main.name, (await main.async('string')) + LAUNCHER);
+                return out;
+              };
             const { data } = await packager.package();
             fs.writeFileSync(file, Buffer.from(data));
             files.push(file);
