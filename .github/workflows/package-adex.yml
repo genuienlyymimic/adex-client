@@ -23,10 +23,35 @@ jobs:
         with:
           node-version: 22
       - name: Install packager
-        run: npm install @turbowarp/packager@3.14.0 jszip@3.10.1
+        run: npm install @turbowarp/packager@3.14.0 jszip@3.10.1 jsdom@26.1.0
       - name: Write script
         run: |
           cat > package.mjs <<'SCRIPT'
+          // The macOS packaging step expects a browser. These give it the few pieces it uses.
+          import zlib from 'node:zlib';
+          import { JSDOM } from 'jsdom';
+          const { window } = new JSDOM('');
+          globalThis.DOMParser = window.DOMParser;
+          globalThis.XMLSerializer = window.XMLSerializer;
+          globalThis.document = window.document;
+          const chunk = (type, data) => {
+            const body = Buffer.concat([Buffer.from(type), data]);
+            const out = Buffer.alloc(body.length + 8);
+            out.writeUInt32BE(data.length, 0); body.copy(out, 4); out.writeUInt32BE(zlib.crc32(body), body.length + 4);
+            return out;
+          };
+          // a plain green 16x16 app icon
+          const head = Buffer.from([0, 0, 0, 16, 0, 0, 0, 16, 8, 6, 0, 0, 0]);
+          const row = Buffer.concat([Buffer.from([0]), Buffer.from(Array(16).fill([0, 168, 107, 255]).flat())]);
+          const png = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', head),
+            chunk('IDAT', zlib.deflateSync(Buffer.concat(Array(16).fill(row)))), chunk('IEND', Buffer.alloc(0))]);
+          globalThis.Image = class { width = 16; height = 16; set src(v) { setImmediate(() => this.onload()); } };
+          const create = document.createElement.bind(document);
+          document.createElement = (tag) => tag !== 'canvas' ? create(tag)
+            : { getContext: () => ({ drawImage() {} }), toBlob: (done) => done(new Blob([png])) };
+          globalThis.FileReader = class {
+            readAsArrayBuffer(blob) { blob.arrayBuffer().then((b) => { this.result = b; this.onload(); }); }
+          };
           import fs from 'node:fs';
           import { execFileSync } from 'node:child_process';
           import JSZip from 'jszip';
