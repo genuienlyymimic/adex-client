@@ -1,7 +1,7 @@
 name: Package Adex
 on:
   schedule:
-    - cron: '17 * * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch:
     inputs:
       force:
@@ -19,12 +19,32 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - name: Check for updates
+        id: check
+        run: |
+          node - <<'CHECK'
+          import { execFileSync } from 'node:child_process';
+          import fs from 'node:fs';
+          const id = 'p1797958303848272377CYW5js';
+          const r = await fetch(`https://api.mistwarp.org/v1/projects/${id}`);
+          if (!r.ok) throw new Error(`${r.status} from MistWarp API`);
+          const { project } = await r.json();
+          const tag = `build-${String(project.edited).replace(/[^0-9A-Za-z]/g, '')}-r5${process.env.FORCE === 'true' ? `-${process.env.GITHUB_RUN_NUMBER}` : ''}`;
+          let latest = '';
+          try { latest = execFileSync('gh', ['release', 'view', '--json', 'tagName', '-q', '.tagName'], { encoding: 'utf8' }).trim(); } catch {}
+          const changed = latest !== tag || process.env.FORCE === 'true';
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `changed=${changed}\ntag=${tag}\n`);
+          console.log(changed ? `Update detected: ${tag}` : `Already up to date (${tag})`);
+          CHECK
       - uses: actions/setup-node@v4
+        if: steps.check.outputs.changed == 'true'
         with:
           node-version: 22
       - name: Install packager
+        if: steps.check.outputs.changed == 'true'
         run: npm install @turbowarp/packager@3.14.0 jszip@3.10.1 jsdom@26.1.0
       - name: Write script
+        if: steps.check.outputs.changed == 'true'
         run: |
           cat > package.mjs <<'SCRIPT'
           // The macOS packaging step expects a browser. These give it the few pieces it uses.
@@ -59,16 +79,13 @@ jobs:
           import Packager from '@turbowarp/packager';
 
           const id = process.env.PROJECT.split('/project/')[1].split(/[/?#]/)[0];
+          const tag = process.env.TAG;
           const get = async (url) => {
             const r = await fetch(url);
             if (!r.ok) throw new Error(`${r.status} from ${url}`);
             return r;
           };
           const { project } = await (await get(`https://api.mistwarp.org/v1/projects/${id}`)).json();
-          const tag = `build-${String(project.edited).replace(/[^0-9A-Za-z]/g, '')}-r5${process.env.FORCE === 'true' ? `-${process.env.GITHUB_RUN_NUMBER}` : ''}`;
-          let latest = '';
-          try { latest = execFileSync('gh', ['release', 'view', '--json', 'tagName', '-q', '.tagName'], { encoding: 'utf8' }).trim(); } catch {}
-          if (latest === tag && process.env.FORCE !== 'true') { console.log('Already up to date'); process.exit(0); }
           if (!project.projectJsonUrl) throw new Error('MistWarp gave no project file. Is the project shared publicly?');
 
           // rebuild the .sb3: project.json plus every costume and sound it names
@@ -80,20 +97,28 @@ jobs:
           console.log('Fonts included:', fonts.map((f) => f.family).join(', ') || 'none with a file');
           const names = [...new Set([...parsed.targets.flatMap((t) => [...t.costumes, ...t.sounds]), ...fonts]
             .map((a) => a.md5ext || `${a.assetId}.${a.dataFormat}`))];
-          for (let i = 0; i < names.length; i += 8) {
-            await Promise.all(names.slice(i, i + 8).map(async (n) =>
+          for (let i = 0; i < names.length; i += 16) {
+            await Promise.all(names.slice(i, i + 16).map(async (n) =>
               zip.file(n, await (await get(`${project.assetsBase}/${n}`)).arrayBuffer())));
           }
           // MistWarp fonts that the TurboWarp packager lacks, added to the project as custom fonts
           const FONT_DIR = 'https://raw.githubusercontent.com/MistWarp/scratch-gui/e9e99d7855fd91b3d467a06c856be65ad6f44d0d/src/lib/tw-scratch-render-fonts/';
+          const FONT_LIST = [
+            ['Playful', 'BadComic-Regular'],
+            ['Bubbly', 'QTKooper'],
+            ['Bits and Bytes', 'freecam-v2'],
+            ['Technological', 'MonospaceBold'],
+            ['Arcade', 'PressStart2P'],
+            ['Archivo', 'Archivo-Regular'],
+            ['Archivo Black', 'Archivo-Black']
+          ];
           parsed.customFonts = parsed.customFonts || [];
-          for (const [family, file] of [['Playful', 'BadComic-Regular'], ['Bubbly', 'QTKooper'], ['Bits and Bytes', 'freecam-v2'],
-            ['Technological', 'MonospaceBold'], ['Arcade', 'PressStart2P'], ['Archivo', 'Archivo-Regular'], ['Archivo Black', 'Archivo-Black']]) {
+          await Promise.all(FONT_LIST.map(async ([family, file]) => {
             const data = Buffer.from(await (await get(`${FONT_DIR}${file}.woff2`)).arrayBuffer());
             const md5ext = `${createHash('md5').update(data).digest('hex')}.woff2`;
             zip.file(md5ext, data);
             parsed.customFonts.push({ system: false, family, fallback: 'Sans Serif', md5ext });
-          }
+          }));
           // SVG text only finds a font that is written inside the costume itself
           const faces = [];
           for (const f of parsed.customFonts.filter((f) => f.md5ext)) {
@@ -160,8 +185,12 @@ jobs:
             swap("app.whenReady().then(() => {\n  createProjectWindow(defaultProjectURL);", "app.whenReady().then(async () => {\n  await serveGame();\n  createProjectWindow(defaultProjectURL);");
             return src;
           }
-          const files = [];
-          for (const [target, file] of [['electron-win64', 'Adex-windows.zip'], ['electron-mac', 'Adex-mac.zip'], ['electron-linux64', 'Adex-linux.zip']]) {
+          const targets = [
+            ['electron-win64', 'Adex-windows.zip'],
+            ['electron-mac', 'Adex-mac.zip'],
+            ['electron-linux64', 'Adex-linux.zip']
+          ];
+          const files = await Promise.all(targets.map(async ([target, file]) => {
             const packager = new Packager.Packager();
             packager.project = loaded;
             packager.options.target = target;
@@ -170,24 +199,27 @@ jobs:
             packager.options.controls.stopAll.enabled = false;
             packager.options.app.windowTitle = 'Adex';
             packager.options.app.packageName = 'Adex';
-              // open the app from the website with adex://
-              const plistProps = packager.getPlistPropertiesForPrimaryExecutable.bind(packager);
-              packager.getPlistPropertiesForPrimaryExecutable = () => ({ ...plistProps(),
-                CFBundleURLTypes: [{ CFBundleURLName: 'Adex', CFBundleURLSchemes: ['adex'] }] });
-              const addElectron = packager.addElectron.bind(packager);
-              packager.addElectron = async (p) => {
-                const out = await addElectron(p);
-                const main = out.file(/electron-main\.js$/)[0];
-                out.file(main.name, patchMain(await main.async('string')) + LAUNCHER);
-                const page = out.file(/index\.html$/)[0];
-                out.file(page.name, (await page.async('string')).replace(/<!DOCTYPE html>/i, (tag) => `${tag}<style>${PAGE_CSS}</style>`));
-                return out;
-              };
+            // open the app from the website with adex://
+            const plistProps = packager.getPlistPropertiesForPrimaryExecutable.bind(packager);
+            packager.getPlistPropertiesForPrimaryExecutable = () => ({ ...plistProps(),
+              CFBundleURLTypes: [{ CFBundleURLName: 'Adex', CFBundleURLSchemes: ['adex'] }] });
+            const addElectron = packager.addElectron.bind(packager);
+            packager.addElectron = async (p) => {
+              const out = await addElectron(p);
+              const main = out.file(/electron-main\.js$/)[0];
+              out.file(main.name, patchMain(await main.async('string')) + LAUNCHER);
+              const page = out.file(/index\.html$/)[0];
+              out.file(page.name, (await page.async('string')).replace(/<!DOCTYPE html>/i, (tag) => `${tag}<style>${PAGE_CSS}</style>`));
+              return out;
+            };
             const { data } = await packager.package();
             fs.writeFileSync(file, Buffer.from(data));
-            files.push(file);
-          }
+            return file;
+          }));
           execFileSync('gh', ['release', 'create', tag, ...files, '--latest', '--title', `Adex ${tag}`, '--notes', 'Built automatically from MistWarp'], { stdio: 'inherit' });
           SCRIPT
       - name: Package and release
+        if: steps.check.outputs.changed == 'true'
+        env:
+          TAG: ${{ steps.check.outputs.tag }}
         run: node package.mjs
